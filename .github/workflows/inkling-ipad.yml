@@ -1,0 +1,87 @@
+name: Build Inkling iPad benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare patched runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          git clone https://github.com/ggml-org/llama.cpp third_party/llama.cpp
+          git -C third_party/llama.cpp checkout 8a97fa98ab1a454709bbf5ac979661feaeadec40
+          git -C third_party/llama.cpp apply ../../patches/llama.cpp-inkling-ios.patch
+      - name: Adapt benchmark for direct iPad launch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('ios/ios_main.mm')
+          s=p.read_text()
+          old='        if (a0 >= g_argc) {\n            printf("usage: info | probe | gen <args...> | rm <path>\\n");'
+          new='''        if (a0 >= g_argc) {
+              freopen("benchmark.txt", "w", stdout);
+              dup2(fileno(stdout), fileno(stderr));
+              setvbuf(stdout, nullptr, _IONBF, 0);
+              setvbuf(stderr, nullptr, _IONBF, 0);
+              printf("Available app memory: %.0f MiB\\n", os_proc_available_memory()/1048576.0);
+              const char * model = "inkling2-26b-flashpin-v2-1p-hot40-q2k-i8mm.gguf";
+              if (access(model, R_OK) != 0) {
+                  printf("Copy the V2 GGUF into On My iPad / InklingBench and reopen the app.\\n");
+              } else {
+                  setenv("INKLING_ALLOW_ONE_PASS", "1", 1);
+                  setenv("INKLING_GREEDY_SKIP_SOFTCAP", "1", 1);
+                  setenv("GGML_SITU_FAST", "accel", 1);
+                  setenv("GGML_MMID_CACHE_MB", "1800", 1);
+                  setenv("GGML_MMID_PIN_N", "24", 1);
+                  setenv("GGML_MMID_OVERLAP", "1", 1);
+                  setenv("GGML_MMID_REPACK", "1", 1);
+                  setenv("GGML_MMID_LRU", "1", 1);
+                  setenv("GGML_MMID_IO_THREADS", "4", 1);
+                  setenv("GGML_MMID_STATS", "1", 1);
+                  setenv("LLAMA_LM_HEAD_SHORTLIST", "off", 1);
+                  const char * args[] = {"gen", "-m", model, "-ngl", "0", "-t", "2", "-tb", "4", "-ub", "64", "-passes", "1", "-k", "4", "-lm", "none", "-lzm", "on", "-c", "2048", "-ctk", "q8_0", "-ctv", "q8_0", "-n", "200", "-p", "Explain how a computer processor works in detail."};
+                  char * argv[sizeof(args)/sizeof(args[0])];
+                  for (size_t i=0; i<sizeof(args)/sizeof(args[0]); ++i) argv[i]=const_cast<char *>(args[i]);
+                  rc=inkling_gen(sizeof(args)/sizeof(args[0]), argv);
+                  printf("Benchmark finished, return code: %d\\n", rc);
+              }'''
+          assert old in s, 'Upstream launch code changed'
+          s=s.replace(old,new).replace('#include <cstdio>', '#include <cstdio>\n#include <cstdlib>')
+          # Ignore system-injected launch arguments in this standalone benchmark.
+          s=s.replace('if (a0 >= g_argc) {', 'if (true) {', 1)
+          # Use the app UI as a simple status screen while output goes to Files.
+          s=s.replace('self.window.rootViewController = vc;', '''UILabel * label = [[UILabel alloc] initWithFrame:vc.view.bounds];
+              label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              label.numberOfLines = 0;
+              label.textAlignment = NSTextAlignmentCenter;
+              label.text = @"Inkling benchmark\\n\\nKeep this app open.\\nResults: Files / On My iPad / InklingBench / benchmark.txt";
+              [vc.view addSubview:label];
+              self.window.rootViewController = vc;''')
+          p.write_text(s)
+          p=Path('ios/build_ios.sh')
+          s=p.read_text()
+          s=s.split('cp "$IOS_PROVISION_PROFILE" "$APP/embedded.mobileprovision"')[0]
+          for key in ('IOS_TEAM_ID','IOS_SIGN_IDENTITY','IOS_PROVISION_PROFILE'):
+              s='\n'.join(line for line in s.split('\n') if not line.startswith(': "${'+key+':?'))
+          s=s.replace('<integer>1</integer></array>', '<integer>1</integer><integer>2</integer></array>')
+          s=s.replace('<key>UIFileSharingEnabled</key><true/>','<key>UIFileSharingEnabled</key><true/>\n<key>LSSupportsOpeningDocumentsInPlace</key><true/>')
+          p.write_text(s+'\n')
+          PY
+      - name: Compile and package unsigned IPA
+        shell: bash
+        run: |
+          IOS_BUNDLE_ID=local.inkling.ipadbench IOS_I8MM=1 REBUILD_LIBS=1 bash ios/build_ios.sh
+          mkdir -p Payload
+          cp -R ios/build/InklingBench.app Payload/
+          zip -qr InklingBench-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InklingBench-unsigned
+          path: InklingBench-unsigned.ipa
